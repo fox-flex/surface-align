@@ -76,8 +76,12 @@ IcpResult icp(const Reference& ref, const Points& live, const Pose& init, const 
         H.noalias() += w * J * J.transpose();
         g.noalias() += w * x.r * J;
       }
-      H.diagonal().array() += 1e-9 * H.trace();  // tiny damping keeps degenerate cases finite
+      H.diagonal().array() += 1e-6 * H.trace();  // damping keeps near-degenerate cases finite
       Vec6 dx = H.ldlt().solve(-g);
+      // Trust region: with weak geometry a single step can jump far; never move more than
+      // half the correspondence gate or ~3 degrees in one iteration.
+      const double sr = dx.head<3>().norm() / 0.05, st = dx.tail<3>().norm() / (0.5 * max_dist);
+      if (std::max(sr, st) > 1) dx /= std::max(sr, st);
       res.T = exp_se3(dx) * res.T;
       ++res.iters;
       if (dx.norm() < prm.eps) break;

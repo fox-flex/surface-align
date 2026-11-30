@@ -44,6 +44,7 @@ Setup load_setup(const std::string& path) {
   opt("voxel", s.voxel);
   opt("ref_voxel", s.ref_voxel);
   opt("ref_frames", s.ref_frames);
+  opt("icp_gates", s.icp_gates);
   opt("tol_mm", s.tol_mm);
   opt("tol_deg", s.tol_deg);
   opt("hold_frames", s.hold_frames);
@@ -83,11 +84,12 @@ Depth read_depth(const std::string& path) {
   }
   png_init_io(png, fp);
   png_read_info(png, info);
-  if (png_get_bit_depth(png, info) != 16 || png_get_channels(png, info) != 1) {
+  if (png_get_channels(png, info) != 1) {
     png_destroy_read_struct(&png, &info, nullptr);
     std::fclose(fp);
-    throw std::runtime_error("expected 16-bit single-channel depth: " + path);
+    throw std::runtime_error("expected a single-channel PNG: " + path);
   }
+  if (png_get_bit_depth(png, info) < 16) png_set_expand_16(png);  // 8-bit masks -> 16 bit
   png_set_swap(png);  // PNG stores big-endian
   png_read_update_info(png, info);
   Depth d;

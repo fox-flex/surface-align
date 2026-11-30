@@ -1,6 +1,8 @@
 // Runs the monitor on a depth sequence and writes one CSV row per processed frame.
 //
 //   align <sequence_dir> --out results.csv [--realtime] [--coarse] [--dump dir] [--max-frames N]
+//         [--displace tx,ty,tz,rx,ry,rz]  move the live cloud by a known offset (mm, deg about the
+//                                          isocenter) to test setup from a large offset
 //
 // --realtime plays frames at their recorded timestamps on a separate thread; frames that
 // arrive while the previous one is still being processed are dropped (latest frame wins).
@@ -13,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <random>
 #include <thread>
 
 #include "surface_align.hpp"
@@ -57,6 +60,7 @@ int main(int argc, char** argv) {
   bool realtime = false, use_coarse = false;
   size_t max_frames = SIZE_MAX;
   int normal_k = 30;
+  double disp[6] = {0, 0, 0, 0, 0, 0};
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--out") out_path = argv[++i];
@@ -65,6 +69,8 @@ int main(int argc, char** argv) {
     else if (a == "--dump") dump = argv[++i];
     else if (a == "--max-frames") max_frames = std::stoul(argv[++i]);
     else if (a == "--normal-k") normal_k = std::stoi(argv[++i]);
+    else if (a == "--displace")
+      std::sscanf(argv[++i], "%lf,%lf,%lf,%lf,%lf,%lf", &disp[0], &disp[1], &disp[2], &disp[3], &disp[4], &disp[5]);
   }
 
   const Setup s = load_setup(seq + "/setup.json");
@@ -95,18 +101,45 @@ int main(int argc, char** argv) {
   std::ofstream out(out_path);
   out << "# isocenter " << iso.x() << " " << iso.y() << " " << iso.z() << "\n";
   out << "frame,t,tx_mm,ty_mm,tz_mm,rx_deg,ry_deg,rz_deg,inliers,rmse_mm,cond,breath_mm,bg_t_mm,bg_r_deg,"
-         "state,iters,n_live,proc_ms,latency_ms,dropped\n";
+         "state,iters,n_live,icp_ms,proc_ms,latency_ms,dropped\n";
 
   Monitor mon(s);
   Pose T = Pose::Identity(), T_bg = Pose::Identity();
+  // Known displacement D of the object (R = Rz*Ry*Rx about the isocenter, then a shift of it).
+  Pose D = Pose::Identity();
+  {
+    const double k = M_PI / 180;
+    D.linear() = (Eigen::AngleAxisd(disp[5] * k, Eigen::Vector3d::UnitZ()) * Eigen::AngleAxisd(disp[4] * k, Eigen::Vector3d::UnitY()) *
+                  Eigen::AngleAxisd(disp[3] * k, Eigen::Vector3d::UnitX())).toRotationMatrix();
+    D.translation() = iso - D.linear() * iso + Eigen::Vector3d(disp[0], disp[1], disp[2]) / 1000;
+  }
+  const bool displaced = !D.isApprox(Pose::Identity());
   std::atomic<int> dropped{0};
 
   auto process = [&](int i, const Depth& depth, Clock::time_point arrived) {
     auto t0 = Clock::now();
     const Points pts = deproject(depth, s.cam, s.T_table_cam, s.max_depth);
-    const Points live = voxel_down(crop(pts, s.roi, &s.breath_roi), s.voxel);
-    if (use_coarse && i == 0) T = coarse_align(ref, live, cam_pos);
-    const IcpResult fit = icp(ref, live, T);
+    Points live = voxel_down(crop(pts, s.roi, &s.breath_roi), s.voxel);
+    if (displaced)
+      for (auto& p : live) p = (D * p.cast<double>()).cast<float>();
+    if (use_coarse && i == 0) {
+      // Global match from scratch: move the cloud by the current (possibly wrong) start pose
+      // so the search cannot benefit from it, then compose back.
+      Points moved;
+      for (const auto& p : live) moved.push_back((T * p.cast<double>()).cast<float>());
+      const Vec3 view = (T * (displaced ? D : Pose::Identity()) * cam_pos.cast<double>()).cast<float>();
+      T = coarse_align(ref, moved, view) * T;
+    }
+    IcpParams prm;
+    prm.max_dist = s.icp_gates;
+    auto t_icp = Clock::now();
+    IcpResult fit = icp(ref, live, T, prm);
+    const double icp_ms = ms_since(t_icp);
+    if (fit.inlier_ratio < 0.5 * s.min_inliers) {
+      // Lost track: try again from the reference pose (re-acquires when the object comes back).
+      IcpResult r = icp(ref, live, Pose::Identity(), prm);
+      if (r.inlier_ratio > fit.inlier_ratio) fit = r;
+    }
     T = fit.T;
     const Offset off = offset_about(T.inverse(), iso);  // object displacement = inverse of live->ref
 
@@ -115,18 +148,18 @@ int main(int argc, char** argv) {
       breath = 1000 * mean_signed_distance(ref_breath, voxel_down(crop(pts, s.breath_roi), s.voxel), T);
 
     Offset bg_off;
-    if (s.bg_roi.set) {
-      T_bg = icp(ref_bg, voxel_down(crop(pts, s.bg_roi), s.voxel), T_bg).T;
+    if (s.bg_roi.set && !mon.camera_moved) {  // once latched, CAMERA_MOVED stays until recalibration
+      T_bg = icp(ref_bg, voxel_down(crop(pts, s.bg_roi), s.voxel), T_bg, prm).T;
       bg_off = offset_about(T_bg.inverse(), iso);
     }
     const State st = mon.update(off, fit, s.bg_roi.set ? &bg_off : nullptr);
     const double proc = ms_since(t0), lat = ms_since(arrived);
 
     char row[512];
-    std::snprintf(row, sizeof row, "%d,%.6f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.5f,%.4f,%.4f,%.4f,%s,%d,%zu,%.2f,%.2f,%d\n",
+    std::snprintf(row, sizeof row, "%d,%.6f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.5f,%.4f,%.4f,%.4f,%s,%d,%zu,%.2f,%.2f,%.2f,%d\n",
                   i, frames[i].t, off.t_mm.x(), off.t_mm.y(), off.t_mm.z(), off.r_deg.x(), off.r_deg.y(),
                   off.r_deg.z(), fit.inlier_ratio, fit.rmse * 1000, fit.cond, breath, bg_off.t_mm.norm(),
-                  bg_off.r_deg.cwiseAbs().maxCoeff(), to_string(st), fit.iters, live.size(), proc, lat, dropped.load());
+                  bg_off.r_deg.cwiseAbs().maxCoeff(), to_string(st), fit.iters, live.size(), icp_ms, proc, lat, dropped.load());
     out << row;
     if (!dump.empty()) write_xyz(dump + "/" + std::to_string(i) + ".bin", live);
   };

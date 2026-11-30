@@ -4,8 +4,11 @@
 //              [--coarse 50:30] [--min-visib 0.5] [--trials 3] [--max-images N]
 //
 // For every visible object instance the reference is the CAD surface placed at the
-// ground-truth pose (the "planned position"); the live cloud is the measured depth around it.
-// ICP starts from a random offset of the given size and must recover the ground truth.
+// ground-truth pose (the "planned position"); the live cloud is the measured depth inside the
+// object's visibility mask (the region of interest). ICP starts from a random offset.
+// Errors are ADD-S (mean distance to the closest surface point, so symmetric parts are fair):
+//   adds_gt_mm   final pose vs the dataset ground truth (includes ground-truth error)
+//   adds_conv_mm final pose vs the pose reached from the ground-truth start (convergence)
 // With --coarse the start offset is large and FPFH + RANSAC runs before ICP.
 #include <chrono>
 #include <cstdio>
@@ -57,6 +60,7 @@ int main(int argc, char** argv) {
   std::string scene = argv[1], models = argv[2], out_path = "tless.csv", mags_s = "0:0,2:1,5:3,10:5", coarse_s;
   double min_visib = 0.5;
   int trials = 3, max_images = 1 << 30;
+  float coarse_voxel = 0.004f;
   for (int i = 3; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--out") out_path = argv[++i];
@@ -65,6 +69,7 @@ int main(int argc, char** argv) {
     else if (a == "--min-visib") min_visib = std::stod(argv[++i]);
     else if (a == "--trials") trials = std::stoi(argv[++i]);
     else if (a == "--max-images") max_images = std::stoi(argv[++i]);
+    else if (a == "--coarse-voxel") coarse_voxel = std::stof(argv[++i]);
   }
   std::vector<std::pair<double, double>> mags;
   {
@@ -79,13 +84,15 @@ int main(int argc, char** argv) {
 
   const json cams = load_json(scene + "/scene_camera.json"), gts = load_json(scene + "/scene_gt.json");
   const json infos = std::filesystem::exists(scene + "/scene_gt_info.json") ? load_json(scene + "/scene_gt_info.json") : json();
-  const std::string scene_name = std::filesystem::path(scene).filename().string();
+  std::filesystem::path sp(scene);
+  if (sp.filename().empty()) sp = sp.parent_path();
+  const std::string scene_name = sp.filename().string();
 
   std::map<int, std::pair<Points, Points>> model_cache;
   std::mt19937 rng(42);
   std::filesystem::create_directories(std::filesystem::absolute(out_path).parent_path());
   std::ofstream out(out_path);
-  out << "scene,im,obj,visib,init_mm,init_deg,err_t_mm,err_r_deg,inliers,rmse_mm,cond,iters,ms,n_live,n_ref\n";
+  out << "scene,im,obj,visib,init_mm,init_deg,adds_gt_mm,adds_conv_mm,err_t_mm,err_r_deg,inliers,rmse_mm,gt_inliers,gt_rmse_mm,cond,iters,ms,n_live,n_ref\n";
 
   int images = 0;
   for (auto it = gts.begin(); it != gts.end() && images < max_images; ++it, ++images) {
@@ -97,7 +104,7 @@ int main(int argc, char** argv) {
     Intrinsics K{cam["cam_K"][0].get<double>(), cam["cam_K"][4].get<double>(), cam["cam_K"][2].get<double>(),
                  cam["cam_K"][5].get<double>(),
                  cam["depth_scale"].get<double>() / 1000.0};
-    const Points scene_pts = deproject(read_depth(scene + name), K, Pose::Identity(), 3.0f);
+    const Depth depth = read_depth(scene + name);
 
     for (size_t j = 0; j < it.value().size(); ++j) {
       const json& g = it.value()[j];
@@ -127,15 +134,37 @@ int main(int argc, char** argv) {
         if (!seen.insert(q(0) | q(1) << 21 | q(2) << 42).second) continue;
         rp.push_back(p), rn.push_back(n);
       }
-      Box box;
-      box.lo = box.hi = rp[0];
-      for (const auto& p : rp) box.lo = box.lo.cwiseMin(p), box.hi = box.hi.cwiseMax(p);
-      box.lo.array() -= 0.01f, box.hi.array() += 0.01f;
-      box.set = true;
-      const Points live = voxel_down(crop(scene_pts, box), 0.003f);
+      char mname[64];
+      std::snprintf(mname, sizeof mname, "/mask_visib/%06d_%06zu.png", std::stoi(im), j);
+      Depth masked = depth;
+      if (std::filesystem::exists(scene + mname)) {
+        const Depth mask = read_depth(scene + mname);
+        for (size_t k = 0; k < masked.data.size(); ++k)
+          if (!mask.data[k]) masked.data[k] = 0;
+      }
+      const Points live = voxel_down(deproject(masked, K, Pose::Identity(), 3.0f), 0.003f);
+      if (live.size() < 50) continue;
       Reference ref;
       ref.build(rp, rn);
       const Eigen::Vector3d c = centroid(rp).cast<double>();
+      // ADD-S between object poses A^-1 and B^-1 (T maps live onto the reference).
+      auto adds = [&](const Pose& A, const Pose& B) {
+        const Pose M = B * A.inverse();
+        double s = 0;
+        for (const auto& r : rp) {
+          uint32_t idx;
+          float d2;
+          Vec3 q = (M * r.cast<double>()).cast<float>();
+          (void)ref.tree->knnSearch(q.data(), 1, &idx, &d2);
+          s += std::sqrt(d2);
+        }
+        return 1000 * s / rp.size();
+      };
+      // Fit quality at the ground-truth pose itself (no ICP), and the pose ICP settles on from there.
+      IcpParams no_iter;
+      no_iter.max_iter = 0;
+      const IcpResult at_gt = icp(ref, live, Pose::Identity(), no_iter);
+      const Pose converged = icp(ref, live, Pose::Identity()).T;
 
       for (auto [mm, deg] : mags) {
         for (int k = 0; k < ((mm == 0 && deg == 0) ? 1 : trials); ++k) {
@@ -146,7 +175,7 @@ int main(int argc, char** argv) {
             // live cloud moved by the offset, so the global search has to find it
             Points moved;
             for (const auto& p : live) moved.push_back((init.inverse() * p.cast<double>()).cast<float>());
-            start = coarse_align(ref, moved, Vec3::Zero(), 0.004f) * init.inverse();
+            start = coarse_align(ref, moved, init.inverse().translation().cast<float>(), coarse_voxel) * init.inverse();
           }
           IcpParams prm;
           const IcpResult fit = icp(ref, live, start, prm);
@@ -154,10 +183,11 @@ int main(int argc, char** argv) {
           // Ground truth: live already sits at the reference, so the right answer is identity.
           double et = (fit.T * c - c).norm() * 1000;
           double er = Eigen::AngleAxisd(fit.T.linear()).angle() * 180 / M_PI;
-          char row[256];
-          std::snprintf(row, sizeof row, "%s,%s,%d,%.3f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.5f,%d,%.2f,%zu,%zu\n",
-                        scene_name.c_str(), im.c_str(), obj, visib, mm, deg, et, er, fit.inlier_ratio,
-                        fit.rmse * 1000, fit.cond, fit.iters, ms, live.size(), rp.size());
+          char row[320];
+          std::snprintf(row, sizeof row, "%s,%s,%d,%.3f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.5f,%d,%.2f,%zu,%zu\n",
+                        scene_name.c_str(), im.c_str(), obj, visib, mm, deg, adds(fit.T, Pose::Identity()),
+                        adds(fit.T, converged), et, er, fit.inlier_ratio, fit.rmse * 1000, at_gt.inlier_ratio,
+                        at_gt.rmse * 1000, fit.cond, fit.iters, ms, live.size(), rp.size());
           out << row;
         }
       }

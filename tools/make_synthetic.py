@@ -79,7 +79,7 @@ def torso():
     b = lambda y: 0.09 + 0.02 * np.exp(-((s(y) - 0.3) / 0.35) ** 2)
     v, t, n, u = tube(a, b, -0.27, 0.27)
     # breathing moves the chest/abdomen top along its normal (weight 0..1)
-    w = np.exp(-((v[:, 1] - 0.03) / 0.09) ** 2) * np.clip(np.sin(u), 0, None) ** 1.5
+    w = np.exp(-((v[:, 1] - 0.03) / 0.08) ** 2) * np.clip(np.sin(u), 0, None) ** 4
     w[-2:] = 0
     return v, t, n, w
 
@@ -105,9 +105,9 @@ STATIC = [
 ]
 
 
-def render(obj_vertices, obj_tris, T_table_cam):
+def render(obj_vertices, obj_tris, T_table_cam, extra=()):
     scene = o3d.t.geometry.RaycastingScene()
-    for m in STATIC + [mesh(obj_vertices, obj_tris)]:
+    for m in STATIC + [mesh(obj_vertices, obj_tris)] + list(extra):
         scene.add_triangles(m)
     extr = np.linalg.inv(T_table_cam)
     rays = scene.create_rays_pinhole(o3d.core.Tensor(K), o3d.core.Tensor(extr), W, H)
@@ -127,7 +127,7 @@ def render(obj_vertices, obj_tris, T_table_cam):
     return np.clip(out, 0, 65535).astype(np.uint16)
 
 
-def write(name, n_frames, motion, shape=torso, cam_motion=None, breath_roi=True):
+def write(name, n_frames, motion, shape=torso, cam_motion=None, breath_roi=True, extra=lambda ts: ()):
     """motion(t) -> (translation m, rotvec rad, breath_mm) of the object about ISO."""
     out = Path("data/synthetic") / name
     (out / "depth").mkdir(parents=True, exist_ok=True)
@@ -140,7 +140,7 @@ def write(name, n_frames, motion, shape=torso, cam_motion=None, breath_roi=True)
         "bg_roi_min": [-0.5, 0.33, -0.01], "bg_roi_max": [0.5, 0.65, 0.40],
     }
     if breath_roi:
-        setup |= {"breath_roi_min": [-0.12, -0.10, 0.14], "breath_roi_max": [0.12, 0.17, 0.40]}
+        setup |= {"breath_roi_min": [-0.15, -0.14, 0.12], "breath_roi_max": [0.15, 0.20, 0.40]}
     (out / "setup.json").write_text(json.dumps(setup, indent=1))
     depth_lines, gt_lines = [], []
     for i in range(n_frames):
@@ -150,7 +150,7 @@ def write(name, n_frames, motion, shape=torso, cam_motion=None, breath_roi=True)
         v = v0 + n0 * (w[:, None] * breath / 1000.0)
         v = (v - ISO) @ R.T + ISO + t
         T = T_cam if cam_motion is None else cam_motion(ts) @ T_cam
-        iio.imwrite(out / f"depth/{i:06d}.png", render(v, tris, T))
+        iio.imwrite(out / f"depth/{i:06d}.png", render(v, tris, T, extra(ts)))
         M_t = t + ISO - R @ ISO  # displacement as a transform about the table origin
         q = Rotation.from_matrix(R).as_quat()
         depth_lines.append(f"{ts:.6f} depth/{i:06d}.png")
@@ -161,6 +161,16 @@ def write(name, n_frames, motion, shape=torso, cam_motion=None, breath_roi=True)
 
 
 ZERO = (np.zeros(3), np.zeros(3), 0.0)
+
+
+def occluder(ts):
+    """A 12 x 14 cm plate held 6 cm above the abdomen from 3 s to 7 s (hides ~20% of the ROI)."""
+    return [box([-0.10, -0.24, 0.26], [0.04, -0.10, 0.27])] if 3.0 <= ts < 7.0 else []
+
+
+def occlusion_motion(ts):
+    """Phantom shifts 1.5 mm laterally at 5 s, while the plate is in view."""
+    return (np.array([1.5e-3, 0, 0]) if ts >= 5.0 else np.zeros(3)), np.zeros(3), 0.0
 
 
 def steps(ts):
@@ -217,7 +227,7 @@ def roll(ts):
 
 
 if __name__ == "__main__":
-    which = set(sys.argv[1:]) or {"static", "steps", "drift", "breathing", "bump", "cylinder"}
+    which = set(sys.argv[1:]) or {"static", "steps", "drift", "breathing", "bump", "cylinder", "occlusion"}
     jobs = {
         "static": lambda: write("static", 300, lambda ts: ZERO),
         "steps": lambda: write("steps", 30 + 27 * 15, steps),
@@ -225,6 +235,7 @@ if __name__ == "__main__":
         "breathing": lambda: write("breathing", 600, breathing),
         "bump": lambda: write("bump", 300, lambda ts: ZERO, cam_motion=bump),
         "cylinder": lambda: write("cylinder", 180, roll, shape=cylinder, breath_roi=False),
+        "occlusion": lambda: write("occlusion", 300, occlusion_motion, extra=occluder),
     }
     for k in jobs:
         if k in which:

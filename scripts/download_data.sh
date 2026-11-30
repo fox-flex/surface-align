@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Downloads the public datasets used by surface-align into ./data (about 4.3 GB).
+# Safe to re-run: finished parts are skipped, partial downloads resume.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p data/tum data/tless data/tless_v2 && cd data
@@ -27,10 +28,13 @@ done
 
 # T-LESS v2 original release: scene 01 from both sensors (structured light vs time-of-flight).
 TL=http://ptak.felk.cvut.cz/darwin/t-less/v2
-for z in t-less_v2_test_primesense_01 t-less_v2_test_kinect_01; do
+for sensor in primesense kinect; do
+  z=t-less_v2_test_${sensor}_01
   if [ ! -f "tless_v2/.$z" ]; then
     get "$TL/$z.zip" "tless_v2/$z.zip"
-    unzip -qo "tless_v2/$z.zip" -d tless_v2 && rm "tless_v2/$z.zip" && touch "tless_v2/.$z"
+    rm -rf tless_v2/tmp && unzip -qo "tless_v2/$z.zip" -d tless_v2/tmp
+    rm -rf "tless_v2/${sensor}_01" && mv tless_v2/tmp/01 "tless_v2/${sensor}_01"
+    rm -rf tless_v2/tmp "tless_v2/$z.zip" && touch "tless_v2/.$z"
   fi
 done
 

@@ -37,6 +37,7 @@ struct Setup {
   float voxel = 0.004f;      // live cloud voxel size, m
   float ref_voxel = 0.002f;  // reference voxel size, m
   int ref_frames = 10;       // frames averaged into the reference
+  std::vector<float> icp_gates = {0.02f, 0.008f, 0.004f};  // ICP correspondence gates, m
   double tol_mm = 3.0, tol_deg = 1.0;  // alignment tolerance
   int hold_frames = 5;                 // consecutive frames before HOLD / release
   double min_inliers = 0.6, max_rmse_mm = 4.0, min_cond = 2e-3;  // quality gate
@@ -56,7 +57,7 @@ struct Depth {  // 16-bit depth image, 0 = no measurement
   std::vector<uint16_t> data;
   uint16_t at(int u, int v) const { return data[size_t(v) * width + u]; }
 };
-Depth read_depth(const std::string& png_path);
+Depth read_depth(const std::string& png_path);  // 16-bit PNG (8-bit is expanded)
 
 // Depth image -> points in the frame given by T (camera pose in that frame).
 Points deproject(const Depth& depth, const Intrinsics& K, const Pose& T, float max_depth);

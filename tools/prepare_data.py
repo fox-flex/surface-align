@@ -16,11 +16,9 @@ from scipy.spatial.transform import Rotation, Slerp
 
 DATA = Path("data")
 
-TUM_K = {  # colour camera intrinsics from the TUM RGB-D page; depth is pre-registered to colour
-    "freiburg1": (517.3, 516.5, 318.6, 255.3),
-    "freiburg2": (520.9, 521.0, 325.1, 249.7),
-    "freiburg3": (535.4, 539.2, 320.1, 247.6),
-}
+# Depth images are pre-registered to colour by the OpenNI driver; TUM's own example code
+# deprojects them with the ROS default intrinsics, so we do the same.
+TUM_K = (525.0, 525.0, 319.5, 239.5)
 
 
 def read_tum_list(path):
@@ -54,9 +52,11 @@ def tum():
             frames.append((ts, path, to_T(pos, slerp([t])[0].as_quat())))
         out = DATA / "seq" / f"tum_{name}"
         out.mkdir(parents=True, exist_ok=True)
-        fx, fy, cx, cy = TUM_K[name.split("_")[0]]
+        fx, fy, cx, cy = TUM_K
         setup = {"fx": fx, "fy": fy, "cx": cx, "cy": cy, "depth_scale": 1 / 5000,
-                 "max_depth": 3.0, "voxel": 0.01, "ref_voxel": 0.005, "ref_frames": 1}
+                 "max_depth": 3.0, "voxel": 0.01, "ref_voxel": 0.005, "ref_frames": 1,
+                 # hand-held Kinect v1 at 1-3 m: larger motion between frames and more noise
+                 "icp_gates": [0.1, 0.05, 0.02, 0.01], "min_inliers": 0.3, "max_rmse_mm": 15}
         (out / "setup.json").write_text(json.dumps(setup, indent=1))
         # The camera moves around a static scene. Seen from the camera, the scene moved by
         # M_i = inv(P_i) @ P_0, which is what the monitor estimates (table frame = first camera frame).
@@ -87,6 +87,117 @@ def tless():
             n = -n
         np.hstack([p, n]).astype(np.float32).tofile(out / f"{ply.stem}.bin")
     print(f"{out}: {len(list(out.glob('*.bin')))} models")
+
+
+def tless_v2(step=10):
+    """Original T-LESS scene 01 from both sensors -> BOP layout, every 10th image.
+    The original release has no visibility masks, so they are rendered here from the CAD
+    models at the ground-truth poses (pixel visible = front-most model surface within 15 mm
+    of the measured depth), the same idea BOP uses."""
+    import shutil
+    import imageio.v3 as iio
+    import open3d as o3d
+    import yaml
+    meshes = {}
+    for sensor in ("primesense", "kinect"):
+        src = DATA / "tless_v2" / f"{sensor}_01"
+        if not src.exists():
+            print(f"missing {src}")
+            continue
+        out = DATA / "tless_v2" / "bop" / f"{sensor}_01"
+        (out / "depth").mkdir(parents=True, exist_ok=True)
+        (out / "mask_visib").mkdir(exist_ok=True)
+        load = lambda p: yaml.load(open(p), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        gt, info = load(src / "gt.yml"), load(src / "info.yml")
+        cam, gts, infos = {}, {}, {}
+        for im in sorted(gt)[::step]:
+            K = np.array(info[im]["cam_K"]).reshape(3, 3)
+            ds = info[im]["depth_scale"]
+            depth = iio.imread(src / "depth" / f"{im:04d}.png")
+            H, W = depth.shape
+            insts, alone = [], []
+            scene = o3d.t.geometry.RaycastingScene()
+            for g in gt[im]:
+                oid = g["obj_id"]
+                if oid not in meshes:
+                    meshes[oid] = o3d.io.read_triangle_mesh(str(DATA / "tless" / "models_cad" / f"obj_{oid:06d}.ply"))
+                T = np.eye(4)
+                T[:3, :3] = np.reshape(g["cam_R_m2c"], (3, 3))
+                T[:3, 3] = g["cam_t_m2c"]
+                m = o3d.t.geometry.TriangleMesh.from_legacy(o3d.geometry.TriangleMesh(meshes[oid]).transform(T))
+                insts.append(scene.add_triangles(m))
+                alone.append(m)
+            rays = scene.create_rays_pinhole(o3d.core.Tensor(K), o3d.core.Tensor(np.eye(4)), W, H)
+            hit = scene.cast_rays(rays)
+            z = hit["t_hit"].numpy() * rays.numpy()[..., 5]  # mm
+            gid = hit["geometry_ids"].numpy()
+            meas = depth * ds
+            gts[str(im)], infos[str(im)] = [], []
+            for j, (g, gi) in enumerate(zip(gt[im], insts)):
+                vis = (gid == gi) & np.isfinite(z) & (meas > 0) & (np.abs(meas - z) < 15)
+                s1 = o3d.t.geometry.RaycastingScene()
+                s1.add_triangles(alone[j])
+                n_all = np.isfinite(s1.cast_rays(rays)["t_hit"].numpy()).sum()
+                iio.imwrite(out / "mask_visib" / f"{im:06d}_{j:06d}.png", (vis * 255).astype(np.uint8))
+                gts[str(im)].append({k: g[k] for k in ("cam_R_m2c", "cam_t_m2c", "obj_id")})
+                infos[str(im)].append({"visib_fract": float(vis.sum() / max(1, n_all))})
+            shutil.copy(src / "depth" / f"{im:04d}.png", out / "depth" / f"{im:06d}.png")
+            cam[str(im)] = {"cam_K": K.ravel().tolist(), "depth_scale": ds}
+        for name, obj in (("scene_camera", cam), ("scene_gt", gts), ("scene_gt_info", infos)):
+            (out / f"{name}.json").write_text(json.dumps(obj))
+        print(f"{out}: {len(cam)} images, depth {W}x{H}")
+
+
+SPYGRT_CAL = {1: "123122061763_cal.txt", 2: "121622060739_cal.txt"}  # serial numbers read from the bags
+
+
+def read_bag(path):
+    """Depth frames, depth intrinsics and the depth->colour extrinsic from a RealSense .bag (ROS 1)."""
+    from rosbags.rosbag1 import Reader
+    from rosbags.typesys import Stores, get_typestore
+    ts = get_typestore(Stores.ROS1_NOETIC)
+    frames, K, units, tf = [], None, 0.001, np.eye(4)
+    with Reader(path) as r:
+        for c, t, raw in r.messages():
+            if c.topic.endswith("Depth_0/info/camera_info"):
+                K = ts.deserialize_ros1(raw, c.msgtype).K
+            elif c.topic.endswith("Depth_Units/value"):
+                units = float(ts.deserialize_ros1(raw, c.msgtype).data)
+            elif c.topic.endswith("Color_0/tf/0"):
+                m = ts.deserialize_ros1(raw, c.msgtype)
+                q = [m.rotation.x, m.rotation.y, m.rotation.z, m.rotation.w]
+                tf = to_T([m.translation.x, m.translation.y, m.translation.z], q)
+            elif c.topic.endswith("Depth_0/image/data"):
+                m = ts.deserialize_ros1(raw, c.msgtype)
+                img = np.frombuffer(m.data, np.uint16).reshape(m.height, m.width)
+                frames.append((t / 1e9, img))
+    return frames, K, units, tf
+
+
+def spygrt(color_tf_is_depth_to_color=True):
+    """SpyGRT's RealSense D415 recordings -> sequences in the calibration-board frame.
+    SpyGRT calibrates in the colour frame, so T_board_depth = T_board_colour @ T_colour_depth."""
+    import imageio.v3 as iio
+    src = DATA / "spygrt" / "SampleData"
+    for k, cal in SPYGRT_CAL.items():
+        frames, K, units, tf = read_bag(src / f"Cam{k}_Obj.bag")
+        T_board_color = np.loadtxt(src / "CalibrationResults" / cal)
+        T_color_depth = tf if color_tf_is_depth_to_color else np.linalg.inv(tf)
+        out = DATA / "seq" / f"spygrt_cam{k}"
+        (out / "depth").mkdir(parents=True, exist_ok=True)
+        lines = []
+        for i, (t, img) in enumerate(frames):
+            iio.imwrite(out / "depth" / f"{i:06d}.png", img)
+            lines.append(f"{t - frames[0][0]:.6f} depth/{i:06d}.png")
+        (out / "depth.txt").write_text("\n".join(lines) + "\n")
+        setup = {"fx": K[0], "fy": K[4], "cx": K[2], "cy": K[5], "depth_scale": units,
+                 "T_table_cam": (T_board_color @ T_color_depth).tolist(), "max_depth": 1.5,
+                 "roi_min": SPYGRT_ROI[0], "roi_max": SPYGRT_ROI[1], "voxel": 0.003, "ref_voxel": 0.002}
+        (out / "setup.json").write_text(json.dumps(setup, indent=1))
+        print(f"{out}: {len(frames)} frames, {frames[-1][0] - frames[0][0]:.2f} s")
+
+
+SPYGRT_ROI = ([-0.12, -0.13, 0.02], [0.12, 0.12, 0.13])  # the phantom only (board frame, z up)
 
 
 if __name__ == "__main__":
