@@ -127,10 +127,13 @@ Same scene, same objects, same ground truth, same pipeline. See docs/decisions.m
 
 The camera moves around a static desk scene; the monitor treats the first frame as the reference and reports how the scene moved relative to the camera. This is far outside the intended use (motions up to 0.2–0.8 m and up to 90°, Kinect v1 noise at 1–3 m), so it is a stress test: the useful question is whether the monitor knows when it cannot be trusted.
 
-| sequence | frames | max motion (mm / deg) | confident (OK/HOLD) | confident but wrong (>5° or >50 mm) | camera err when confident, median (mm) | rot err when confident, median (deg) | ms/frame |
-|---|---|---|---|---|---|---|---|
-| freiburg1_rpy | 716 | 209 / 113 | 42 | 2 | 26.7 | 1.5 | 304.4 |
-| freiburg1_xyz | 795 | 412 / 22 | 766 | 5 | 27.8 | 1.2 | 71.1 |
+| sequence | frames | max motion (mm / deg) | confident, loose gate | …of which wrong | confident, default gate | …of which wrong  | camera err when confident (default gate), median mm | ms/frame |
+|---|---|---|---|---|---|---|---|---|
+| freiburg1_rpy | 716 | 209 / 113 | 42 | 2 | 29 | 0 | 21.6 | 304.4 |
+| freiburg1_xyz | 795 | 412 / 22 | 766 | 5 | 447 | 0 | 27.8 | 71.1 |
+| freiburg2_xyz | 3666 | 1049 / 16 | 3428 | 532 | 1593 | 1 | 29.8 | 91.8 |
+
+*Wrong* = more than 5° or 50 mm from motion capture. The TUM setups loosen the inlier gate to 0.3 so that hand-held frames are not all flagged; that lets wrong poses through once the camera is 200 mm+ from the reference view (fr2/xyz moves up to 1 m). With the default gate (0.6) almost none get through. Keep the default gate.
 
 On the first frames of fr1/xyz our result matches Open3D's ICP within ~1 mm, and both differ from motion capture by 3–7 mm / 0.2–0.8° (section 7 has the full comparison), so the remaining error is a property of the data (Kinect v1 depth, hand-held motion, shrinking overlap), not of this implementation.
 

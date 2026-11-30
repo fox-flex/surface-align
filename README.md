@@ -134,9 +134,11 @@ No data was collected for this project. Every number comes from these sources:
   runs. The failures are tiny, near-symmetric parts, where a wrong pose fits the depth as well as the
   right one, so the quality gate cannot flag them. FPFH global registration succeeds in only 9 % of runs
   (39 % within 5 mm). On the larger phantom it succeeds every time.
-- **Hand-held, large motion (TUM).** Errors are around 27 mm. Open3D and small_gicp produce the same
-  errors on the same clouds, so this is a limit of the data and setup, not of this implementation. The
-  monitor still flags most of those frames as `UNCERTAIN`.
+- **Hand-held, large motion (TUM).** Errors are around 30 mm. Open3D and small_gicp produce the same
+  errors on the same clouds, so this is a limit of the data and setup, not of this implementation.
+  The TUM runs used a loosened inlier gate (0.3), and that let 532 wrong poses through as confident on
+  fr2/xyz, once the camera was 200 mm or more from the reference view. With the default gate (0.6), 1
+  wrong pose gets through across all three sequences. Keep the default gate.
 - **The breathing region must cover all the moving anatomy.** In an earlier phantom, breathing
   that reached outside the excluded box biased the rigid offset by 1.6 mm at a 6 mm chest rise.
 - **Two cameras.** On the SpyGRT recordings, the shipped calibration puts the two cameras' views of the

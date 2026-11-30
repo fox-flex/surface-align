@@ -40,6 +40,7 @@ def tum():
     for src in sorted((DATA / "tum").glob("rgbd_dataset_*")):
         name = src.name.replace("rgbd_dataset_", "")
         gt = np.array(read_tum_list(src / "groundtruth.txt"), float)
+        gt = gt[np.r_[True, np.diff(gt[:, 0]) > 0]]  # fr2/xyz repeats some timestamps
         slerp = Slerp(gt[:, 0], Rotation.from_quat(gt[:, 4:8]))
         frames = []
         for ts, path in read_tum_list(src / "depth.txt"):

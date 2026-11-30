@@ -357,14 +357,20 @@ def tum():
         Re = R.from_euler("ZYX", d[["rz_deg", "ry_deg", "rx_deg"]].values, degrees=True)
         te = d[["tx_mm", "ty_mm", "tz_mm"]].values / 1000 + iso - Re.apply(iso)
         ec = np.linalg.norm(te - g[:, 1:4], axis=1) * 1000
-        conf = d.state.isin(["OK", "HOLD"]).values
         wrong = (er > 5) | (ec > 50)
+        conf = d.state.isin(["OK", "HOLD"]).values  # gate used for TUM: inliers >= 0.3
+        strict = conf & (d.inliers.values >= 0.6)    # default gate: inliers >= 0.6
         rows.append({"sequence": name, "frames": len(d), "max motion (mm / deg)": f"{np.linalg.norm(g[:, 1:4], axis=1).max() * 1000:.0f} / {np.degrees(Rg.magnitude()).max():.0f}",
-                     "confident (OK/HOLD)": int(conf.sum()), "confident but wrong (>5° or >50 mm)": int((conf & wrong).sum()),
-                     "camera err when confident, median (mm)": np.median(ec[conf]) if conf.any() else np.nan,
-                     "rot err when confident, median (deg)": np.median(er[conf]) if conf.any() else np.nan,
+                     "confident, loose gate": int(conf.sum()), "…of which wrong": int((conf & wrong).sum()),
+                     "confident, default gate": int(strict.sum()), "…of which wrong ": int((strict & wrong).sum()),
+                     "camera err when confident (default gate), median mm": np.median(ec[strict]) if strict.any() else np.nan,
                      "ms/frame": d.proc_ms.median()})
     table(pd.DataFrame(rows), 1)
+    md("*Wrong* = more than 5° or 50 mm from motion capture. The TUM setups loosen the inlier gate to 0.3 so that "
+       "hand-held frames are not all flagged; that lets wrong poses through once the camera is 200 mm+ from the "
+       "reference view (fr2/xyz moves up to 1 m). With the default gate (0.6) almost none get through. "
+       "Keep the default gate.")
+    md()
     md("On the first frames of fr1/xyz our result matches Open3D's ICP within ~1 mm, and both differ from motion "
        "capture by 3–7 mm / 0.2–0.8° (section 7 has the full comparison), so the remaining error is a property of the "
        "data (Kinect v1 depth, hand-held motion, shrinking overlap), not of this implementation.")
